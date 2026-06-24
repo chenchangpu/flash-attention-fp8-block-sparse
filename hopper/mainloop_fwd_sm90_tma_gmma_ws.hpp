@@ -30,7 +30,7 @@ using namespace cute;
 
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool BlockSparse_=false>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -52,6 +52,7 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool PackGQA = PackGQA_;
     static constexpr bool Split = Split_;
     static constexpr bool V_colmajor = V_colmajor_;
+    static constexpr bool BlockSparse = BlockSparse_;
     static constexpr bool Transpose_V = Is_FP8 && !V_colmajor;
     static constexpr bool Use_TMA_Q = !PackGQA;
     static constexpr bool Use_TMA_KV = !PagedKVNonTMA;
@@ -68,6 +69,10 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
+
+    static_assert(!BlockSparse || (Is_FP8 && kHeadDim == 128 && kHeadDimV == 128), "BlockSparse v1 only supports FP8 head_dim=128");
+    static_assert(!BlockSparse || (!Is_causal && !Is_local && !Has_softcap && !Varlen && !PagedKVNonTMA && !AppendKV && !HasQv && !PackGQA && !Split),
+                  "BlockSparse v1 only supports dense-shape, non-causal, non-local, non-paged, non-split forward");
 
     using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split>;
@@ -244,6 +249,7 @@ struct CollectiveMainloopFwdSm90 {
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
     using StrideDescale = cute::Stride<int64_t, int64_t>;
+    using StrideBlockSparse = cute::Stride<int64_t, int64_t, int64_t, int64_t>;
 
     using TMA_Q = decltype(make_tma_copy_A_sm90(
         GmemTiledCopyQ{},
@@ -385,6 +391,9 @@ struct CollectiveMainloopFwdSm90 {
         float const softmax_scale;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
+        int const* ptr_block_sparse_indices;
+        StrideBlockSparse const stride_block_sparse;
+        int const block_sparse_num_blocks;
         int const window_size_left = -1, window_size_right = -1, attention_chunk = 0;
         float const softcap_val;
         int const num_splits;
@@ -441,6 +450,9 @@ struct CollectiveMainloopFwdSm90 {
         float const softmax_scale_log2;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
+        int const* ptr_block_sparse_indices;
+        StrideBlockSparse const stride_block_sparse;
+        int const block_sparse_num_blocks;
         float const softcap_val;
         int const window_size_left, window_size_right;
         cutlass::FastDivmod attention_chunk_divmod;
@@ -559,6 +571,7 @@ struct CollectiveMainloopFwdSm90 {
                 !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
+                args.ptr_block_sparse_indices, args.stride_block_sparse, args.block_sparse_num_blocks,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Split ? 1 : args.num_splits,
@@ -586,6 +599,16 @@ struct CollectiveMainloopFwdSm90 {
         }
     }
 
+    CUTLASS_DEVICE
+    static int get_block_sparse_n_block(Params const& params, int const bidb, int const bidh_kv,
+                                        int const m_block, int const sparse_slot) {
+        int64_t const offset = int64_t(bidb) * get<0>(params.stride_block_sparse)
+                             + int64_t(bidh_kv) * get<1>(params.stride_block_sparse)
+                             + int64_t(m_block) * get<2>(params.stride_block_sparse)
+                             + int64_t(sparse_slot) * get<3>(params.stride_block_sparse);
+        return params.ptr_block_sparse_indices[offset];
+    }
+
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
     load(Params const& params,
@@ -610,7 +633,12 @@ struct CollectiveMainloopFwdSm90 {
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
             params.qhead_per_khead_divmod);
         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (BlockSparse) {
+            if (params.block_sparse_num_blocks <= 0) {
+                scheduler_prefetch();
+                return;
+            }
+        } else if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) {
                 scheduler_prefetch();
                 return;
@@ -790,7 +818,13 @@ struct CollectiveMainloopFwdSm90 {
             pipeline_vt.consumer_release(smem_pipe_read);
         };
 
-        int n_block = n_block_max - 1;
+        int n_block = [&] {
+            if constexpr (BlockSparse) {
+                return get_block_sparse_n_block(params, bidb, bidh_kv, m_block, params.block_sparse_num_blocks - 1);
+            } else {
+                return n_block_max - 1;
+            }
+        }();
 
         int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (threadIdx.x / 32) % 4, 0);
         // If this is true, we're guaranteed that only the first warp will execute this function
@@ -856,29 +890,55 @@ struct CollectiveMainloopFwdSm90 {
             if (should_load_KV) { load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/); }
         }
         int n_block_prev = n_block;
-        --n_block;
-        #pragma unroll (!Transpose_V && Use_TMA_KV ? 2 : 1)
-        for (; n_block >= n_block_min; --n_block) {
-            PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
-            ++smem_pipe_write;
-            if (should_load_KV) {
-                if constexpr (PagedKVNonTMA) {
-                    paged_kv_manager.template load_page_table<false /*Seqlenk_mask*/>(n_block);
-                } else {
-                    paged_kv_manager.load_page_table_TMA(n_block);
-                }
-                if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/); }
-                load_K(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
-                if constexpr (!Transpose_V) {
-                    if constexpr (IntraWGOverlap) {
-                        load_V(n_block_prev, smem_pipe_write_v, cute::true_type{} /*Seqlenk_mask*/);
+        if constexpr (BlockSparse) {
+            for (int sparse_slot = params.block_sparse_num_blocks - 2; sparse_slot >= 0; --sparse_slot) {
+                n_block = get_block_sparse_n_block(params, bidb, bidh_kv, m_block, sparse_slot);
+                PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
+                ++smem_pipe_write;
+                if (should_load_KV) {
+                    if constexpr (PagedKVNonTMA) {
+                        paged_kv_manager.template load_page_table<true /*Seqlenk_mask*/>(n_block);
                     } else {
-                        load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
+                        paged_kv_manager.load_page_table_TMA(n_block);
+                    }
+                    if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/); }
+                    load_K(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/);
+                    if constexpr (!Transpose_V) {
+                        if constexpr (IntraWGOverlap) {
+                            load_V(n_block_prev, smem_pipe_write_v, cute::true_type{} /*Seqlenk_mask*/);
+                        } else {
+                            load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/);
+                        }
                     }
                 }
+                n_block_prev = n_block;
+                if constexpr (Transpose_V) { copy_Vt_to_V(smem_pipe_write_v); }
             }
-            n_block_prev = n_block;
-            if constexpr (Transpose_V) { copy_Vt_to_V(smem_pipe_write_v); }
+        } else {
+            --n_block;
+            #pragma unroll (!Transpose_V && Use_TMA_KV ? 2 : 1)
+            for (; n_block >= n_block_min; --n_block) {
+                PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
+                ++smem_pipe_write;
+                if (should_load_KV) {
+                    if constexpr (PagedKVNonTMA) {
+                        paged_kv_manager.template load_page_table<false /*Seqlenk_mask*/>(n_block);
+                    } else {
+                        paged_kv_manager.load_page_table_TMA(n_block);
+                    }
+                    if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/); }
+                    load_K(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
+                    if constexpr (!Transpose_V) {
+                        if constexpr (IntraWGOverlap) {
+                            load_V(n_block_prev, smem_pipe_write_v, cute::true_type{} /*Seqlenk_mask*/);
+                        } else {
+                            load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
+                        }
+                    }
+                }
+                n_block_prev = n_block;
+                if constexpr (Transpose_V) { copy_Vt_to_V(smem_pipe_write_v); }
+            }
         }
         scheduler_prefetch();
         if constexpr (!Transpose_V && IntraWGOverlap) {
@@ -979,7 +1039,9 @@ struct CollectiveMainloopFwdSm90 {
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
             params.qhead_per_khead_divmod);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (BlockSparse) {
+            if (params.block_sparse_num_blocks <= 0) { return false; }
+        } else if constexpr (Is_causal || Is_local || Varlen || Split) {
             if (n_block_max <= n_block_min) { return false; }
         }
 
@@ -1057,7 +1119,13 @@ struct CollectiveMainloopFwdSm90 {
 
         int const seqlen_q = seqlen_info.seqlen_q;
         int const seqlen_k = seqlen_info.seqlen_k;
-        int n_block = n_block_max - 1;
+        int n_block = [&] {
+            if constexpr (BlockSparse) {
+                return get_block_sparse_n_block(params, bidb, bidh_kv, m_block, params.block_sparse_num_blocks - 1);
+            } else {
+                return n_block_max - 1;
+            }
+        }();
 
         flash::Mask<kBlockM, kBlockN, PackGQA, TiledMmaQK> mask(
             thread_idx, seqlen_q, seqlen_k, params.window_size_left, params.window_size_right, 0 /*sink_token_length*/,
@@ -1160,7 +1228,6 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
             if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
             if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
-            --n_block;
 
             // Need to initialize tOrO in the case of RescaleOBeforeGemm where we will scale tOrO even in the 1st iter
             clear(tOrO);
@@ -1206,7 +1273,16 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { arrive_on_P_write_barrier(); }
             };
 
-            if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
+            if constexpr (BlockSparse) {
+                auto sparse_mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<true /*Seqlenk_mask*/, false /*Causal_mask*/, false /*Is_local*/>(tSrS, m_block, n_block); };
+                #pragma unroll 1
+                for (int sparse_slot = params.block_sparse_num_blocks - 2; sparse_slot >= 0; --sparse_slot) {
+                    int const n_block_sparse = get_block_sparse_n_block(params, bidb, bidh_kv, m_block, sparse_slot);
+                    fwd_step(n_block_sparse, sparse_mask_fn, cute::true_type{} /*check_inf*/);
+                }
+            } else {
+                --n_block;
+                if constexpr (Is_causal || Is_local) { // Separate iterations with causal or local masking
                 auto mask_fn = [&](auto& tSrS, int n_block) { mask.template apply<false /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
                 int const n_block_min_causal_local_mask = BlockMN_t::get_n_block_min_causal_local_mask(
                     seqlen_info, m_block, n_block_min, params.window_size_right,
@@ -1232,6 +1308,7 @@ struct CollectiveMainloopFwdSm90 {
                 for (; n_block >= n_block_min; --n_block) {
                     fwd_step(n_block, local_mask_fn, cute::bool_constant<Is_local>{} /*check_inf*/);
                 }
+            }
             }
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);

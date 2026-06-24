@@ -153,6 +153,7 @@ struct CollectiveMainloopFwdSm80 {
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
     using StrideDescale = cute::Stride<int64_t, int64_t>;
+    using StrideBlockSparse = cute::Stride<int64_t, int64_t, int64_t, int64_t>;
 
     static constexpr bool Share_QV_Smem = Q_in_regs;
 
@@ -202,6 +203,9 @@ struct CollectiveMainloopFwdSm80 {
         float const softmax_scale;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
+        int const* ptr_block_sparse_indices;
+        StrideBlockSparse const stride_block_sparse;
+        int const block_sparse_num_blocks;
         int const window_size_left = -1, window_size_right = -1, attention_chunk = 0;
         float const softcap_val;
         int const num_splits;
@@ -247,6 +251,9 @@ struct CollectiveMainloopFwdSm80 {
         float const softmax_scale_log2;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
+        int const* ptr_block_sparse_indices;
+        StrideBlockSparse const stride_block_sparse;
+        int const block_sparse_num_blocks;
         float const softcap_val;
         int const window_size_left, window_size_right;
         cutlass::FastDivmod attention_chunk_divmod;
@@ -296,6 +303,7 @@ struct CollectiveMainloopFwdSm80 {
                 !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
+                args.ptr_block_sparse_indices, args.stride_block_sparse, args.block_sparse_num_blocks,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.window_size_left, args.window_size_right, attention_chunk_divmod,
                 !Split ? 1 : args.num_splits,
