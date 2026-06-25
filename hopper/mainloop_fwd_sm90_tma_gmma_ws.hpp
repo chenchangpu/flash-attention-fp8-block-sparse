@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include <cutlass/cutlass.h>
 #include <cutlass/array.h>
 #include <cutlass/numeric_types.h>
@@ -30,7 +32,8 @@ using namespace cute;
 
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool BlockSparse_=false>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool BlockSparse_=false,
+        class ElementV_=Element_, class ElementAccumPV_=ElementAccum_>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -39,9 +42,17 @@ struct CollectiveMainloopFwdSm90 {
     using TileShape_MNK_PV = Shape<decltype(get<0>(TileShape_MNK{})), Int<kHeadDimV>, decltype(get<1>(TileShape_MNK{}))>;
     using TileShape_MNK_QV = Shape<decltype(get<0>(TileShape_MNK{})), decltype(get<1>(TileShape_MNK{})), Int<kHeadDimV>>;
     using Element = Element_;
+    using ElementQK = Element_;
+    using ElementV = ElementV_;
+    using ElementP = ElementV_;
     using ElementAccum = ElementAccum_;
+    using ElementAccumQK = ElementAccum_;
+    using ElementAccumPV = ElementAccumPV_;
     using ArchTag = ArchTag_;
-    static constexpr bool Is_FP8 = cute::is_same_v<Element, cutlass::float_e4m3_t> || cute::is_same_v<Element, cutlass::float_e5m2_t>;;
+    static constexpr bool Is_QK_FP8 = cute::is_same_v<ElementQK, cutlass::float_e4m3_t> || cute::is_same_v<ElementQK, cutlass::float_e5m2_t>;
+    static constexpr bool Is_QK_INT8 = cute::is_same_v<ElementQK, int8_t>;
+    static constexpr bool Is_V_FP8 = cute::is_same_v<ElementV, cutlass::float_e4m3_t> || cute::is_same_v<ElementV, cutlass::float_e5m2_t>;
+    static constexpr bool Is_FP8 = Is_V_FP8;
     static constexpr bool Is_causal = Is_causal_;
     static constexpr bool Is_local = Is_local_;
     static constexpr bool Has_softcap = Has_softcap_;
@@ -53,7 +64,7 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool Split = Split_;
     static constexpr bool V_colmajor = V_colmajor_;
     static constexpr bool BlockSparse = BlockSparse_;
-    static constexpr bool Transpose_V = Is_FP8 && !V_colmajor;
+    static constexpr bool Transpose_V = Is_V_FP8 && !V_colmajor;
     static constexpr bool Use_TMA_Q = !PackGQA;
     static constexpr bool Use_TMA_KV = !PagedKVNonTMA;
     static_assert(Use_TMA_KV || CUTE_STATIC_V(size(ClusterShape{})) == 1, "If not using TMA for KV, ClusterShape must be 1");
@@ -63,14 +74,14 @@ struct CollectiveMainloopFwdSm90 {
 
     static_assert(ArchTag::kMinComputeCapability >= 90);
 
-    static constexpr cute::GMMA::Major MmaMajorV = !Is_FP8 && !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;
+    static constexpr cute::GMMA::Major MmaMajorV = !Is_V_FP8 && !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;
     static constexpr cute::GMMA::Major TmaMajorV = !V_colmajor ? GMMA::Major::MN : GMMA::Major::K;
 
     static constexpr int kBlockM = get<0>(TileShape_MNK{});
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
 
-    static_assert(!BlockSparse || (Is_FP8 && kHeadDim == 128 && kHeadDimV == 128), "BlockSparse v1 only supports FP8 head_dim=128");
+    static_assert(!BlockSparse || (Is_V_FP8 && kHeadDim == 128 && kHeadDimV == 128), "BlockSparse v1 only supports FP8 V head_dim=128");
     static_assert(!BlockSparse || (!Is_causal && !Is_local && !Has_softcap && !Varlen && !PagedKVNonTMA && !AppendKV && !HasQv && !PackGQA && !Split),
                   "BlockSparse v1 only supports dense-shape, non-causal, non-local, non-paged, non-split forward");
 
@@ -95,8 +106,8 @@ struct CollectiveMainloopFwdSm90 {
     using TiledMmaQK = decltype(cute::make_tiled_mma(
         std::conditional_t<
             !MmaQK_is_RS,
-            decltype(cute::GMMA::ss_op_selector<Element, Element, ElementAccum, TileShape_MNK>()),
-            decltype(cute::GMMA::rs_op_selector<Element, Element, ElementAccum, TileShape_MNK>())
+            decltype(cute::GMMA::ss_op_selector<ElementQK, ElementQK, ElementAccumQK, TileShape_MNK>()),
+            decltype(cute::GMMA::rs_op_selector<ElementQK, ElementQK, ElementAccumQK, TileShape_MNK>())
         >{},
         AtomLayoutQK{}));
     using AtomLayoutPV = std::conditional_t<
@@ -107,18 +118,18 @@ struct CollectiveMainloopFwdSm90 {
     using TiledMmaPV = decltype(cute::make_tiled_mma(
         std::conditional_t<
             !MmaPV_is_RS,
-            decltype(cute::GMMA::ss_op_selector<Element, Element, ElementAccum,
+            decltype(cute::GMMA::ss_op_selector<ElementP, ElementV, ElementAccumPV,
                      TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>()),
-            decltype(cute::GMMA::rs_op_selector<Element, Element, ElementAccum,
+            decltype(cute::GMMA::rs_op_selector<ElementP, ElementV, ElementAccumPV,
                      TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>())
         >{},
         AtomLayoutPV{}));
     using TiledMmaQV = decltype(cute::make_tiled_mma(
-        cute::GMMA::ss_op_selector<Element, Element, ElementAccum, TileShape_MNK_QV>(),
+        cute::GMMA::ss_op_selector<ElementQK, ElementQK, ElementAccumQK, TileShape_MNK_QV>(),
         AtomLayoutQK{}));
     // For hdim64,512, WG1 can use RS but WG2 must use SS
     using TiledMmaPV_RS = decltype(cute::make_tiled_mma(
-        cute::GMMA::rs_op_selector<Element, Element, ElementAccum, TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>(),
+        cute::GMMA::rs_op_selector<ElementP, ElementV, ElementAccumPV, TileShape_MNK_PV, GMMA::Major::K, MmaMajorV>(),
         AtomLayoutPV{}));
 
     static constexpr int NumMmaThreadsQK = size(TiledMmaQK{});
@@ -129,34 +140,34 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr int NumMmaWarpGroups = NumMmaThreads / cutlass::NumThreadsPerWarpGroup;
     static_assert(NumMmaWarpGroups == 1 || NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);
 
-    using SmemLayoutAtomQ = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomQ = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementQK,
         decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
     using SmemLayoutQ = decltype(tile_to_shape(SmemLayoutAtomQ{}, select<0, 2>(TileShape_MNK{})));
 
-    using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementQK,
         decltype(cute::get<1>(TileShape_MNK{})), decltype(cute::get<2>(TileShape_MNK{}))>());
     using SmemLayoutK = decltype(tile_to_shape(
         SmemLayoutAtomK{},
         make_shape(shape<1>(TileShape_MNK{}), shape<2>(TileShape_MNK{}), Int<kStages>{})));
 
-    using SmemLayoutAtomVt = decltype(cutlass::gemm::collective::detail::ss_smem_selector<TmaMajorV, Element,
+    using SmemLayoutAtomVt = decltype(cutlass::gemm::collective::detail::ss_smem_selector<TmaMajorV, ElementV,
                                       Int<kHeadDimV>, decltype(cute::get<2>(TileShape_MNK_PV{}))>());
     using SmemLayoutVt = decltype(tile_to_shape(
         SmemLayoutAtomVt{},
         make_shape(Int<kHeadDimV>{}, shape<2>(TileShape_MNK_PV{}), Int<kStages>{}),
         std::conditional_t<TmaMajorV == GMMA::Major::K, cute::Step<_1, _2, _3>, cute::Step<_2, _1, _3>>{}));
 
-    using SmemLayoutAtomVtMma = decltype(cutlass::gemm::collective::detail::ss_smem_selector<MmaMajorV, Element,
+    using SmemLayoutAtomVtMma = decltype(cutlass::gemm::collective::detail::ss_smem_selector<MmaMajorV, ElementV,
                                          Int<kHeadDimV>, decltype(cute::get<2>(TileShape_MNK_PV{}))>());
     using SmemLayoutVtMma = decltype(tile_to_shape(
         SmemLayoutAtomVtMma{},
         make_shape(Int<kHeadDimV>{}, shape<2>(TileShape_MNK_PV{}), Int<kStages>{}),
         std::conditional_t<MmaMajorV == GMMA::Major::K, cute::Step<_1, _2, _3>, cute::Step<_2, _1, _3>>{}));
 
-    using SmemLayoutAtomQv = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomQv = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementQK,
         decltype(cute::get<0>(TileShape_MNK_QV{})), decltype(cute::get<2>(TileShape_MNK_QV{}))>());
     using SmemLayoutQv = decltype(tile_to_shape(SmemLayoutAtomQv{}, select<0, 2>(TileShape_MNK_QV{})));
-    using SmemLayoutAtomVMmaQV = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomVMmaQV = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementQK,
         decltype(cute::get<1>(TileShape_MNK_QV{})), decltype(cute::get<2>(TileShape_MNK_QV{}))>());
     using SmemLayoutVMmaQV = decltype(tile_to_shape(
         SmemLayoutAtomVMmaQV{},
@@ -164,20 +175,20 @@ struct CollectiveMainloopFwdSm90 {
     static_assert(CUTE_STATIC_V(size(SmemLayoutVMmaQV{})) == size(SmemLayoutVtMma{}));
 
     // Only used if we're using cp.async to load V
-    using SmemLayoutAtomVCpAsync = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomVCpAsync = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementV,
         decltype(cute::get<1>(TileShape_MNK{})), Int<kHeadDimV>>());
     using SmemLayoutVCpAsync = decltype(tile_to_shape(
         SmemLayoutAtomVCpAsync{},
         make_shape(shape<1>(TileShape_MNK{}), Int<kHeadDimV>{}, Int<kStages>{})));
 
-    using SmemLayoutAtomP = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
+    using SmemLayoutAtomP = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, ElementP,
         decltype(cute::get<0>(TileShape_MNK{})), decltype(cute::get<1>(TileShape_MNK{}))>());
     using SmemLayoutP = decltype(tile_to_shape(SmemLayoutAtomP{}, select<0, 1>(TileShape_MNK{})));
 
     // Only for LargeHeadDimV where WG0 sends WG1 the scales
     using SmemLayoutScale = cute::Layout<cute::Shape<Int<kBlockM>, Int<kStages>>>;
 
-    using SmemCopyAtomP = Copy_Atom<cute::SM90_U32x4_STSM_N, Element>;
+    using SmemCopyAtomP = Copy_Atom<cute::SM90_U32x4_STSM_N, ElementP>;
 
     // Use LDSM.T and STSM to transpose V in the case of FP8 and V being row-major.
     // For FP16/BF16 we don't do any transposing.
@@ -192,7 +203,7 @@ struct CollectiveMainloopFwdSm90 {
     using LDSM_value_stride = Stride<_1, _2, _16, _4>;
     using LDSM_divide_shape = std::conditional_t<kHeadDimV_multiple_64, Shape<_64, _8>, Shape<_32, _8>>;
     using S2RTiledCopyVt = decltype(make_tiled_copy(
-        Copy_Atom<SM75_U16x8_LDSM_T, Element>{}, Layout<LDSM_thread_shape, LDSM_thread_stride>{},
+        Copy_Atom<SM75_U16x8_LDSM_T, ElementV>{}, Layout<LDSM_thread_shape, LDSM_thread_stride>{},
         Layout<LDSM_value_shape, LDSM_value_stride>{}));
 
     using STSM_thread_shape  = std::conditional_t<kHeadDimV_multiple_64, Shape<_8, _4, _4, _1>, Shape<_8, _4, _2, _2>>;
@@ -207,7 +218,7 @@ struct CollectiveMainloopFwdSm90 {
     // using STSM_value_stride = Stride<_4, _1, _0, _8>;
     // using STSM_divide_shape = Shape<_16, _16>;
     using R2STiledCopyV = decltype(make_tiled_copy(
-        Copy_Atom<SM90_U32x4_STSM_N, Element>{}, Layout<STSM_thread_shape, STSM_thread_stride>{},
+        Copy_Atom<SM90_U32x4_STSM_N, ElementV>{}, Layout<STSM_thread_shape, STSM_thread_stride>{},
         Layout<STSM_value_shape, STSM_value_stride>{}));
 
     using GmemTiledCopyQ = cute::SM90_TMA_LOAD;
@@ -215,15 +226,15 @@ struct CollectiveMainloopFwdSm90 {
 
     // We use CpAsync for K and V if PagedKVNonTMA and AppendKV, since TMA doesn't work there
     static constexpr int kHeadDimGCD = cute::gcd(kHeadDim, kHeadDimV);
-    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(Element);
+    static constexpr int kGmemElemsPerLoad = sizeof(cute::uint128_t) / sizeof(ElementQK);
     static_assert(kHeadDimGCD % kGmemElemsPerLoad == 0, "Headdim and HeaddimV must be a multiple of kGmemElemsPerLoad");
     // We want each "row" to have 64 elements (128 bytes, i.e. 1 cache line). E.g. if hdim=128, we want each
     // thread to have 4 loads in the M direction and 2 vectorized load in the K direction.
     // We want each thread to have at least 2 loads in the K direction since in the case of non-interleaved
     // rotary (combining elements at indices 0 and rotary_dim/2, 1 and rotary_dim/2+1, etc), each thread will
     // load twice from the same row.
-    static constexpr int kBytePerHalfRow = kHeadDimGCD / 2 * sizeof(Element);
-    static constexpr int kBlockKGmem = (kBytePerHalfRow % 128 == 0 ? 128 : (kBytePerHalfRow % 64 == 0 ? 64 : 32)) / sizeof(Element);
+    static constexpr int kBytePerHalfRow = kHeadDimGCD / 2 * sizeof(ElementQK);
+    static constexpr int kBlockKGmem = (kBytePerHalfRow % 128 == 0 ? 128 : (kBytePerHalfRow % 64 == 0 ? 64 : 32)) / sizeof(ElementQK);
     static constexpr int kGmemThreadsPerRow = kBlockKGmem / kGmemElemsPerLoad;
     static_assert(NumMmaThreads % kGmemThreadsPerRow == 0, "NumMmaThreads must be a multiple of kGmemThreadsPerRow");
     // We assume threads loading the same row are in the same warp. This is for an optimization in PagedKVNonTMA where
@@ -234,7 +245,7 @@ struct CollectiveMainloopFwdSm90 {
     // If AppendKV, we'll be loading Q for rotary, and we assume divisibility to avoid predication
     static_assert(!AppendKV || kBlockM % CUTE_STATIC_V(shape<0>(GmemLayoutAtom{})) == 0, "kBlockM must be a multiple of NumMmaThreads / kGmemThreadsPerRow");
     using GmemTiledCopyAppendKV = decltype(
-        make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, Element>{},
+        make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, ElementQK>{},
                         GmemLayoutAtom{},
                         Layout<Shape<_1, Int<kGmemElemsPerLoad>>>{}));  // Val layout, 8 or 16 vals per store
 
@@ -248,43 +259,43 @@ struct CollectiveMainloopFwdSm90 {
     using StridePageTable = cute::Stride<int64_t, _1>;
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
-    using StrideDescale = cute::Stride<int64_t, int64_t>;
+    using StrideDescale = cute::Stride<int64_t, int64_t, int64_t>;
     using StrideBlockSparse = cute::Stride<int64_t, int64_t, int64_t, int64_t>;
 
     using TMA_Q = decltype(make_tma_copy_A_sm90(
         GmemTiledCopyQ{},
-        make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQKV{}, StrideQK{}),
+        make_tensor(make_gmem_ptr(static_cast<ElementQK const*>(nullptr)), ShapeQKV{}, StrideQK{}),
         SmemLayoutQ{},
         TileShape_MNK{},
         ClusterShape{}));
 
     using TMA_K = decltype(make_tma_copy_B_sm90(
         GmemTiledCopyKV{},
-        make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQKV{}, StrideQK{}),
+        make_tensor(make_gmem_ptr(static_cast<ElementQK const*>(nullptr)), ShapeQKV{}, StrideQK{}),
         take<0, 2>(SmemLayoutK{}),
         TileShape_MNK{},
         ClusterShape{})); // mcast along M mode for this N load, if any
 
     using TMA_V = decltype(make_tma_copy(
         GmemTiledCopyKV{},
-        make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQKV{}, select<1, 0, 2, 3>(StrideV{})),
+        make_tensor(make_gmem_ptr(static_cast<ElementV const*>(nullptr)), ShapeQKV{}, select<1, 0, 2, 3>(StrideV{})),
         take<0, 2>(SmemLayoutVt{}),
         select<1, 2>(TileShape_MNK_PV{}),
         size<0>(ClusterShape{}))); // mcast along M mode for this N load, if any
 
     using TMA_Qv_ = decltype(make_tma_copy_A_sm90(
         GmemTiledCopyQ{},
-        make_tensor(make_gmem_ptr(static_cast<Element const*>(nullptr)), ShapeQKV{}, StrideQK{}),
+        make_tensor(make_gmem_ptr(static_cast<ElementQK const*>(nullptr)), ShapeQKV{}, StrideQK{}),
         SmemLayoutQv{},
         TileShape_MNK_QV{},
         ClusterShape{}));
     using TMA_Qv = std::conditional_t<HasQv, TMA_Qv_, std::nullptr_t>;
 
     // Set the bytes transferred in this TMA transaction (may involve multiple issues)
-    static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<Element> / 8);
-    static constexpr uint32_t TmaTransactionBytesK = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<Element> / 8);
-    static constexpr uint32_t TmaTransactionBytesV = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutVt{})) * cutlass::sizeof_bits_v<Element> / 8);
-    static constexpr uint32_t TmaTransactionBytesQv = static_cast<uint32_t>(size(SmemLayoutQv{}) * cutlass::sizeof_bits_v<Element> / 8);
+    static constexpr uint32_t TmaTransactionBytesQ = static_cast<uint32_t>(size(SmemLayoutQ{}) * cutlass::sizeof_bits_v<ElementQK> / 8);
+    static constexpr uint32_t TmaTransactionBytesK = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutK{})) * cutlass::sizeof_bits_v<ElementQK> / 8);
+    static constexpr uint32_t TmaTransactionBytesV = static_cast<uint32_t>(size(take<0, 2>(SmemLayoutVt{})) * cutlass::sizeof_bits_v<ElementV> / 8);
+    static constexpr uint32_t TmaTransactionBytesQv = static_cast<uint32_t>(size(SmemLayoutQv{}) * cutlass::sizeof_bits_v<ElementQK> / 8);
 
     using PipelineTmaAsync = std::conditional_t<CUTE_STATIC_V(size(ClusterShape{})) == 1, typename cutlass::PipelineTmaAsyncNoCluster<kStages>, typename cutlass::PipelineTmaAsync<kStages>>;
     using MainloopPipelineK = std::conditional_t<Use_TMA_KV, PipelineTmaAsync, typename cutlass::PipelineAsync<kStages>>;
@@ -305,30 +316,30 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr size_t SmemAlignmentP = cutlass::detail::alignment_for_swizzle(SmemLayoutP{});
     static_assert(SmemAlignmentP >= 128, "Require at least 128B alignment");
 
-    using SmemP_t = std::conditional_t<MmaPV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutP>, SmemAlignmentP>>;
+    using SmemP_t = std::conditional_t<MmaPV_is_RS, cute::array<ElementP, 0>, cute::array_aligned<ElementP, cute::cosize_v<SmemLayoutP>, SmemAlignmentP>>;
     using SmemScale_t = std::conditional_t<!LargeHeadDimV, cute::array<float, 0>, cute::array_aligned<float, cute::cosize_v<SmemLayoutScale>, 128>>;
-    using SmemQv_t = std::conditional_t<!HasQv, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutQv>, SmemAlignmentQv>>;
+    using SmemQv_t = std::conditional_t<!HasQv, cute::array<ElementQK, 0>, cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutQv>, SmemAlignmentQv>>;
     // Sometimes even with SmemP_t = cute::array<Element, 0>, putting it in the TensorStorage struct causes
     // smem size to go from 227KB to 228KB and we get "invalid argument".
 
     struct TensorStorageWithoutPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose), _0> {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
+        cute::array_aligned<ElementV, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
     };
 
     struct TensorStorageWithPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
+        cute::array_aligned<ElementV, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemP_t smem_p;
     };
     struct TensorStorageWithPScaleNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
+        cute::array_aligned<ElementV, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemP_t smem_p;
         SmemScale_t smem_scale;
@@ -344,10 +355,10 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr size_t SmemAlignmentV = cutlass::detail::alignment_for_swizzle(SmemLayoutVtMma{});
     static_assert(SmemAlignmentVt >= 128 and SmemAlignmentV >= 128, "Require at least 128B alignment");
     struct TensorStorageTransposeV : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentV), _0> {
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutVtMma>, SmemAlignmentV> smem_v;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVt> smem_vt;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
+        cute::array_aligned<ElementV, cute::cosize_v<SmemLayoutVtMma>, SmemAlignmentV> smem_v;
+        cute::array_aligned<ElementV, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVt> smem_vt;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
+        cute::array_aligned<ElementQK, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
         SmemQv_t smem_qv;
         SmemScale_t smem_scale;
     };
@@ -363,26 +374,26 @@ struct CollectiveMainloopFwdSm90 {
 
     // Host side kernel arguments
     struct Arguments {
-        Element const* const ptr_Q;
+        ElementQK const* const ptr_Q;
         ShapeQKV const shape_Q;
         StrideQK const stride_Q;
-        Element* const ptr_K;  // not Element const* since we might append to KV cache in-place
+        ElementQK* const ptr_K;  // not const since we might append to KV cache in-place
         ShapeQKV const shape_K;
         StrideQK const stride_K;
-        Element* const ptr_V;
+        ElementV* const ptr_V;
         int32_t const headdim_v;
         StrideV const stride_V;
-        Element const* const ptr_K_new;
+        ElementQK const* const ptr_K_new;
         ShapeQKV const shape_K_new;
         StrideQK const stride_K_new;
-        Element const* const ptr_V_new;
+        ElementV const* const ptr_V_new;
         StrideV const stride_V_new;
-        Element const* const ptr_Qv;
+        ElementQK const* const ptr_Qv;
         StrideQK const stride_Qv;
-        Element const* const ptr_rotary_cos;
+        ElementQK const* const ptr_rotary_cos;
         ShapeRotary const shape_rotary;
         StrideRotary const stride_rotary_cos;
-        Element const* const ptr_rotary_sin;
+        ElementQK const* const ptr_rotary_sin;
         StrideRotary const stride_rotary_sin;
         bool const is_rotary_interleaved;
         int const* const ptr_pagetable;
@@ -409,30 +420,30 @@ struct CollectiveMainloopFwdSm90 {
 
     // Device side kernel params
     struct Params {
-        Element const* const ptr_Q;
+        ElementQK const* const ptr_Q;
         ShapeQKV const shape_Q;
         StrideQK const stride_Q;
         ShapeQPacked const shape_Q_packed;
         StrideQPacked const stride_Q_packed;
-        Element* const ptr_K;
+        ElementQK* const ptr_K;
         ShapeQKV const shape_K;
         StrideQK const stride_K;
-        Element* const ptr_V;
+        ElementV* const ptr_V;
         int32_t const headdim_v;
         StrideV const stride_V;
-        Element const* const ptr_K_new;
+        ElementQK const* const ptr_K_new;
         ShapeQKV const shape_K_new;
         StrideQK const stride_K_new;
-        Element const* const ptr_V_new;
+        ElementV const* const ptr_V_new;
         StrideV const stride_V_new;
-        Element const* const ptr_Qv;
+        ElementQK const* const ptr_Qv;
         StrideV const stride_Qv;
         ShapeQPacked const shape_Qv_packed;
         StrideQPacked const stride_Qv_packed;
-        Element const* const ptr_rotary_cos;
+        ElementQK const* const ptr_rotary_cos;
         ShapeRotary const shape_rotary;
         StrideRotary const stride_rotary_cos;
-        Element const* const ptr_rotary_sin;
+        ElementQK const* const ptr_rotary_sin;
         StrideRotary const stride_rotary_sin;
         bool const is_rotary_interleaved;
         int const* const ptr_pagetable;
@@ -609,6 +620,63 @@ struct CollectiveMainloopFwdSm90 {
         return params.ptr_block_sparse_indices[offset];
     }
 
+    CUTLASS_DEVICE
+    static float get_q_descale(Params const& params, int const bidb, int const bidh_kv, int const m_block) {
+        if (params.ptr_q_descale == nullptr) { return 1.0f; }
+        int64_t const offset = int64_t(bidb) * get<0>(params.stride_q_descale)
+                             + int64_t(bidh_kv) * get<1>(params.stride_q_descale)
+                             + int64_t(m_block) * get<2>(params.stride_q_descale);
+        return params.ptr_q_descale[offset];
+    }
+
+    CUTLASS_DEVICE
+    static float get_k_descale(Params const& params, int const bidb, int const bidh_kv, int const n_block) {
+        if (params.ptr_k_descale == nullptr) { return 1.0f; }
+        int64_t const offset = int64_t(bidb) * get<0>(params.stride_k_descale)
+                             + int64_t(bidh_kv) * get<1>(params.stride_k_descale)
+                             + int64_t(n_block) * get<2>(params.stride_k_descale);
+        return params.ptr_k_descale[offset];
+    }
+
+    template <typename TensorScores, typename TensorCoord>
+    CUTLASS_DEVICE static void apply_qk_descale(TensorScores &scores, TensorCoord const& scores_coord,
+                                                Params const& params, int const bidb, int const bidh_kv,
+                                                int const m_block, int const n_block) {
+        if constexpr (Is_QK_INT8) {
+            float const scale = get_q_descale(params, bidb, bidh_kv, m_block) * get_k_descale(params, bidb, bidh_kv, n_block);
+            Tensor scores_rowcol = make_tensor(scores.data(), flash::convert_layout_acc_rowcol(scores.layout()));
+            #pragma unroll
+            for (int mi = 0; mi < size<0>(scores_rowcol); ++mi) {
+                #pragma unroll
+                for (int ni = 0; ni < size<1>(scores_rowcol); ++ni) {
+                    scores_rowcol(mi, ni) *= scale;
+                }
+            }
+        }
+    }
+
+    template <typename TensorO, typename TensorCoord>
+    CUTLASS_DEVICE static void apply_v_descale(TensorO &acc_o, TensorCoord const& acc_o_coord,
+                                               Params const& params, int const bidb, int const bidh_kv) {
+        if constexpr (Is_V_FP8) {
+            if (params.ptr_v_descale != nullptr && get<2>(params.stride_v_descale) != 0) {
+                Tensor acc_o_rowcol = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
+                Tensor acc_o_coord_rowcol = make_tensor(acc_o_coord.data(), flash::convert_layout_acc_rowcol(acc_o_coord.layout()));
+                #pragma unroll
+                for (int mi = 0; mi < size<0>(acc_o_rowcol); ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) {
+                        int const col = get<1>(acc_o_coord_rowcol(mi, ni));
+                        float const scale = params.ptr_v_descale[int64_t(bidb) * get<0>(params.stride_v_descale)
+                                                               + int64_t(bidh_kv) * get<1>(params.stride_v_descale)
+                                                               + int64_t(col) * get<2>(params.stride_v_descale)];
+                        acc_o_rowcol(mi, ni) *= scale;
+                    }
+                }
+            }
+        }
+    }
+
     template <typename SchedulerPrefetch, typename SharedStorage>
     CUTLASS_DEVICE void
     load(Params const& params,
@@ -718,11 +786,11 @@ struct CollectiveMainloopFwdSm90 {
         // This is used to index into the batch dimension of mK and mV
         int const bidb_kv_idx = !is_varlen_k && !params.ptr_pagetable ? bidb_kv : 0;
 
-        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
+        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, ElementQK, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
         PagedKVManager_t paged_kv_manager(
             params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
             params.ptr_K, params.shape_K, params.stride_K,
-            params.ptr_V, params.headdim_v, params.stride_V,
+            reinterpret_cast<ElementQK*>(params.ptr_V), params.headdim_v, params.stride_V,
             params.page_size_divmod, params.blockN_per_page_size_divmod,
             bidb_kv, bidh_kv, thread_idx, seqlen_info.seqlen_k, seqlen_info.leftpad_k, bidb_kv_idx
         );
@@ -863,7 +931,7 @@ struct CollectiveMainloopFwdSm90 {
             cutlass::arch::NamedBarrier::sync(NumMmaThreadsQK + NumProducerThreads, static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
             Tensor mQ = make_tensor(make_gmem_ptr(params.ptr_Q + seqlen_info.offset_q * get<0>(params.stride_Q)), params.shape_Q_packed, params.stride_Q_packed)(_, _, bidh, !is_varlen_q ? bidb : 0);
             Tensor sQ_pi = cute::as_position_independent_swizzle_tensor(sQ);
-            using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK{}), get<2>(TileShape_MNK{}), NumProducerThreads, Element>;
+            using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK{}), get<2>(TileShape_MNK{}), NumProducerThreads, ElementQK>;
             PackGQAt::load_Q(mQ, sQ_pi, params.qhead_per_khead_divmod, thread_idx, seqlen_info.seqlen_q, m_block);
             auto &barrier_Q = shared_storage.pipelines.barrier_Q;
             cutlass::arch::cpasync_barrier_arrive(reinterpret_cast<uint64_t*>(&barrier_Q));
@@ -871,7 +939,7 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (HasQv) {
                 Tensor mQv = make_tensor(make_gmem_ptr(params.ptr_Qv + seqlen_info.offset_q * get<0>(params.stride_Qv)), params.shape_Qv_packed, params.stride_Qv_packed)(_, _, bidh, !is_varlen_q ? bidb : 0);
                 Tensor sQv_pi = cute::as_position_independent_swizzle_tensor(sQv);
-                using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK_QV{}), get<2>(TileShape_MNK_QV{}), NumProducerThreads, Element>;
+                using PackGQAt = flash::PackGQAManager<get<0>(TileShape_MNK_QV{}), get<2>(TileShape_MNK_QV{}), NumProducerThreads, ElementQK>;
                 PackGQAt::load_Q(mQv, sQv_pi, params.qhead_per_khead_divmod, thread_idx, seqlen_info.seqlen_q, m_block);
                 auto &barrier_Qv = shared_storage.pipelines.barrier_Qv;
                 cutlass::arch::cpasync_barrier_arrive(reinterpret_cast<uint64_t*>(&barrier_Qv));
@@ -1133,7 +1201,7 @@ struct CollectiveMainloopFwdSm90 {
         );
 
         float softcap_val = params.softcap_val;
-        if constexpr (Has_softcap && Is_FP8) {
+        if constexpr (Has_softcap && Is_QK_FP8) {
             float const q_descale = params.ptr_q_descale == nullptr ? 1.0f : params.ptr_q_descale[bidb * get<0>(params.stride_q_descale) + bidh_kv * get<1>(params.stride_q_descale)];
             float const k_descale = params.ptr_k_descale == nullptr ? 1.0f : params.ptr_k_descale[bidb * get<0>(params.stride_k_descale) + bidh_kv * get<1>(params.stride_k_descale)];
             softcap_val *= q_descale * k_descale;
@@ -1164,7 +1232,7 @@ struct CollectiveMainloopFwdSm90 {
             barrier_Q.wait(work_idx % 2);
         } else {
             if (get<1>(params.shape_rotary) > 0) {  // Apply rotary to Q
-                using Rotary_t = Rotary<kBlockM, kHeadDim, NumMmaThreadsQK, Element, !(Is_causal || Is_local) /*FixedPosition*/>;
+                using Rotary_t = Rotary<kBlockM, kHeadDim, NumMmaThreadsQK, ElementQK, !(Is_causal || Is_local) /*FixedPosition*/>;
                 Rotary_t rotary(params.ptr_rotary_cos, params.shape_rotary, params.stride_rotary_cos,
                                 params.ptr_rotary_sin, params.stride_rotary_sin,
                                 params.is_rotary_interleaved, thread_idx, seqlen_q,
@@ -1195,7 +1263,7 @@ struct CollectiveMainloopFwdSm90 {
         }
 
         if constexpr (MmaQK_is_RS) {
-            using SmemCopyAtomQ = Copy_Atom<cute::SM75_U32x4_LDSM_N, Element>;
+            using SmemCopyAtomQ = Copy_Atom<cute::SM75_U32x4_LDSM_N, ElementQK>;
             auto smem_tiled_copy_Q = make_tiled_copy_A(SmemCopyAtomQ{}, tiled_mma_qk);
             auto smem_thr_copy_Q = smem_tiled_copy_Q.get_thread_slice(thread_idx);
             Tensor tSrQ_copy_view = smem_thr_copy_Q.retile_D(tSrQ);
@@ -1204,9 +1272,18 @@ struct CollectiveMainloopFwdSm90 {
         }
 
         if constexpr (IntraWGOverlap) {
-            Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+            Tensor tSrS_acc = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
             consumer_wait(pipeline_k, smem_pipe_read);
-            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
+            flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS_acc);
+            Tensor tSrS = [&] {
+                if constexpr (cute::is_same_v<ElementAccumQK, float>) {
+                    return tSrS_acc;
+                } else {
+                    Tensor tSrS_fp32 = make_tensor_like<float>(tSrS_acc);
+                    convert_type_out(tSrS_acc, tSrS_fp32);
+                    return tSrS_fp32;
+                }
+            }();
             warpgroup_wait<0>();
             pipeline_k.consumer_release(smem_pipe_read);
             if constexpr (HasQv) {
@@ -1214,6 +1291,7 @@ struct CollectiveMainloopFwdSm90 {
                 consumer_wait(pipeline_v, smem_pipe_read);
                 flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
             }
+            apply_qk_descale(tSrS, tSrS, params, bidb, bidh_kv, m_block, n_block);
             scoremod_premask_fn(tSrS);
             mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block);
 
@@ -1223,7 +1301,7 @@ struct CollectiveMainloopFwdSm90 {
             softmax.template online_softmax</*Is_first=*/true, /*Check_inf=*/true>(tSrS);
             if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
             Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
-            Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
+            Tensor tOrP = make_tensor_like<ElementP>(tOrP_acc);
             convert_type_out(tOrP_acc, tOrP);
             if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
             if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
@@ -1238,10 +1316,19 @@ struct CollectiveMainloopFwdSm90 {
                 static constexpr bool Check_inf = decltype(check_inf_type)::value;
                 PipelineState smem_pipe_read_v(smem_pipe_read.index(), smem_pipe_read.phase(), smem_pipe_read.count());
                 ++smem_pipe_read;
-                Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+                Tensor tSrS_acc = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
                 if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_k, smem_pipe_read); }
                 warp_scheduler_barrier_sync();
-                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
+                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS_acc);
+                Tensor tSrS = [&] {
+                    if constexpr (cute::is_same_v<ElementAccumQK, float>) {
+                        return tSrS_acc;
+                    } else {
+                        Tensor tSrS_fp32 = make_tensor_like<float>(tSrS_acc);
+                        convert_type_out(tSrS_acc, tSrS_fp32);
+                        return tSrS_fp32;
+                    }
+                }();
                 if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
                 if constexpr(!HasQv) {
                     if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_v, smem_pipe_read_v); }
@@ -1256,6 +1343,7 @@ struct CollectiveMainloopFwdSm90 {
                     consumer_wait(pipeline_v, smem_pipe_read);
                     flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(tiled_mma_qv, tSrQv, tSrV(_, _, _, smem_pipe_read.index()), tSrS);
                 }
+                apply_qk_descale(tSrS, tSrS, params, bidb, bidh_kv, m_block, n_block);
                 scoremod_premask_fn(tSrS);
                 mask_fn(tSrS, n_block);
                 cute::copy(softmax.template max_get_scale</*Is_first=*/false, Check_inf>(tSrS), scores_scale);
@@ -1315,7 +1403,8 @@ struct CollectiveMainloopFwdSm90 {
             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
             if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
             flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
-            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr || get<2>(params.stride_v_descale) != 0
+                ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
             cute::copy(softmax.finalize(v_descale), scores_scale);
             if constexpr (LargeHeadDimV) {
                 cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PEmpty) /*id*/);
@@ -1325,6 +1414,7 @@ struct CollectiveMainloopFwdSm90 {
             warpgroup_wait<0>();
             pipeline_v.consumer_release(smem_pipe_read);  // release V, otherwise producers will hang
             softmax.rescale_o(tOrO, scores_scale);
+            apply_v_descale(tOrO, taccOcO, params, bidb, bidh_kv);
             if constexpr (Is_FP8 && !V_colmajor) { flash::permute_output_fp8(tOrO); }
             ++smem_pipe_read;
 
@@ -1337,9 +1427,18 @@ struct CollectiveMainloopFwdSm90 {
                 static constexpr bool Check_inf = decltype(check_inf_type)::value;
                 auto smem_pipe_read_prev = smem_pipe_read;
                 if constexpr (!Is_first_iter) { ++smem_pipe_read; }
-                Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
+                Tensor tSrS_acc = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_MNK{}));
                 consumer_wait(pipeline_k, smem_pipe_read);
-                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
+                flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS_acc);
+                Tensor tSrS = [&] {
+                    if constexpr (cute::is_same_v<ElementAccumQK, float>) {
+                        return tSrS_acc;
+                    } else {
+                        Tensor tSrS_fp32 = make_tensor_like<float>(tSrS_acc);
+                        convert_type_out(tSrS_acc, tSrS_fp32);
+                        return tSrS_fp32;
+                    }
+                }();
                 if constexpr (!HasQv) {
                     warp_scheduler_barrier_arrive();
                     warpgroup_wait<0>();
@@ -1355,6 +1454,7 @@ struct CollectiveMainloopFwdSm90 {
                     pipeline_k.consumer_release(smem_pipe_read);  // release K
                     warpgroup_wait<0>();
                 }
+                apply_qk_descale(tSrS, tSrS, params, bidb, bidh_kv, m_block, n_block);
                 scoremod_premask_fn(tSrS);
                 mask_fn(tSrS, n_block);
                 Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
@@ -1362,7 +1462,7 @@ struct CollectiveMainloopFwdSm90 {
                 softmax.template online_softmax</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
                 if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
                 Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
-                Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
+                Tensor tOrP = make_tensor_like<ElementP>(tOrP_acc);
                 convert_type_out(tOrP_acc, tOrP);
                 if constexpr (Is_FP8 && V_colmajor) { flash::permute_Aregs_fp8(tOrP); }
                 if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
@@ -1413,7 +1513,8 @@ struct CollectiveMainloopFwdSm90 {
             warp_scheduler_barrier_arrive();
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr || get<2>(params.stride_v_descale) != 0
+                ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
             Tensor scores_scale = softmax.finalize(v_descale);
             if constexpr (LargeHeadDimV) {
                 cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PEmpty) /*id*/);
@@ -1421,6 +1522,7 @@ struct CollectiveMainloopFwdSm90 {
                 cutlass::arch::NamedBarrier::arrive(NumMmaThreads, static_cast<uint32_t>(FwdNamedBarriers::PFull) /*id*/);
             }
             softmax.rescale_o(tOrO, scores_scale);
+            apply_v_descale(tOrO, taccOcO, params, bidb, bidh_kv);
             if constexpr (Is_FP8 && !V_colmajor) { flash::permute_output_fp8(tOrO); }
             ++smem_pipe_read;
         }
@@ -1667,7 +1769,7 @@ struct CollectiveMainloopFwdSm90 {
         static constexpr int kBlockN = get<1>(TileShape_MNK{});
         static constexpr int kHeadDim = get<2>(TileShape_MNK{});
         int const seqlen_k_new = seqlen_info.seqlen_k_new;
-        using Rotary_t = Rotary<kBlockN, kHeadDim, NumMmaThreads, Element>;
+        using Rotary_t = Rotary<kBlockN, kHeadDim, NumMmaThreads, ElementQK>;
         Rotary_t rotary(params.ptr_rotary_cos, params.shape_rotary, params.stride_rotary_cos,
                         params.ptr_rotary_sin, params.stride_rotary_sin,
                         params.is_rotary_interleaved, thread_idx, seqlen_k_new,
@@ -1676,11 +1778,11 @@ struct CollectiveMainloopFwdSm90 {
         // This is used to index into the batch dimension of mK and mV
         int const bidb_kv_idx = !is_varlen_k && !params.ptr_pagetable ? bidb_kv : 0;
 
-        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, Element, true /*KV_Same_Iter*/, 2 /*LoadsPerRow_LB*/>;
+        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, ElementQK, true /*KV_Same_Iter*/, 2 /*LoadsPerRow_LB*/>;
         PagedKVManager_t paged_kv_manager(
             params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
             params.ptr_K, params.shape_K, params.stride_K,
-            params.ptr_V, params.headdim_v, params.stride_V,
+            reinterpret_cast<ElementQK*>(params.ptr_V), params.headdim_v, params.stride_V,
             params.page_size_divmod, params.blockN_per_page_size_divmod,
             bidb_kv, bidh_kv, thread_idx, seqlen_k_new, offset_k, bidb_kv_idx
             // passing offset_k instead of leftpad_k will move the PageTable pointer to the right position

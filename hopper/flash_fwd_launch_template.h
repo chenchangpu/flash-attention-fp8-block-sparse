@@ -27,12 +27,13 @@ using namespace cute;
 
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
-          bool PackGQA, bool Split, bool V_colmajor, bool BlockSparse=false>
+          bool PackGQA, bool Split, bool V_colmajor, bool BlockSparse=false,
+          typename ElementV=Element, typename ElementAccumQK=float, typename ElementAccumPV=float>
 void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
     static_assert(!(AppendKV && !Varlen), "AppendKV requires Varlen");
-    static constexpr bool Is_FP8 = cute::is_same_v<Element, cutlass::float_e4m3_t> || cute::is_same_v<Element, cutlass::float_e5m2_t>;
+    static constexpr bool Is_FP8 = cute::is_same_v<ElementV, cutlass::float_e4m3_t> || cute::is_same_v<ElementV, cutlass::float_e5m2_t>;
     static constexpr bool FP8_TransposeV = Is_FP8 && !V_colmajor;
     using ArchTag = std::conditional_t<Arch >= 90, cutlass::arch::Sm90, cutlass::arch::Sm80>;
 
@@ -52,7 +53,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ClusterShape = cute::Shape<Int<ClusterM>, _1, _1>;
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
-        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, BlockSparse>,
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, ElementAccumQK, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, BlockSparse, ElementV, ElementAccumPV>,
         flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
     >;
     using CollectiveEpilogue = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
@@ -98,13 +99,13 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         {!params.page_table ? (!is_varlen_k ? params.seqlen_k : params.total_k) : params.page_size,
          params.d, params.h_k, !params.page_table ? batch_k : params.num_pages},  // shape_K
         {params.k_row_stride, _1{}, params.k_head_stride, !is_varlen_k ? params.k_batch_stride : 0},  // stride_K
-        static_cast<Element*>(params.v_ptr),
+        static_cast<ElementV*>(params.v_ptr),
         params.dv,  // headdim_v
         v_strides,  // stride_V
         static_cast<Element const*>(params.knew_ptr),
         {!is_varlen_k_new ? params.seqlen_knew : params.total_knew, params.d, params.h_k, !is_varlen_k_new ? params.b : 1},  // shape_K_new
         {params.knew_row_stride, _1{}, params.knew_head_stride, !is_varlen_k_new ? params.knew_batch_stride : 0},  // stride_K_new
-        static_cast<Element const*>(params.vnew_ptr),
+        static_cast<ElementV const*>(params.vnew_ptr),
         {params.vnew_row_stride, _1{}, params.vnew_head_stride, !is_varlen_k_new ? params.vnew_batch_stride : 0}, // stride_V_new
         static_cast<Element const*>(params.qv_ptr),
         {params.qv_row_stride, _1{}, params.qv_head_stride, !is_varlen_q ? params.qv_batch_stride : 0},  // stride_Qv
@@ -120,9 +121,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         {params.page_table_batch_stride, _1{}},  // stride_page_table
         params.scale_softmax,
         params.q_descale_ptr, params.k_descale_ptr, params.v_descale_ptr,
-        {params.q_descale_batch_stride, params.q_descale_head_stride},
-        {params.k_descale_batch_stride, params.k_descale_head_stride},
-        {params.v_descale_batch_stride, params.v_descale_head_stride},
+        {params.q_descale_batch_stride, params.q_descale_head_stride, params.q_descale_mblock_stride},
+        {params.k_descale_batch_stride, params.k_descale_head_stride, params.k_descale_nblock_stride},
+        {params.v_descale_batch_stride, params.v_descale_head_stride, params.v_descale_dim_stride},
         params.block_sparse_indices,
         {params.block_sparse_batch_stride, params.block_sparse_head_stride, params.block_sparse_mblock_stride, params.block_sparse_slot_stride},
         params.block_sparse_num_blocks,

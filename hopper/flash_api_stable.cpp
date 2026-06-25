@@ -1187,6 +1187,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             params.q_descale_ptr = static_cast<float*>(q_descale.data_ptr());
             params.q_descale_batch_stride = q_descale.stride(0);
             params.q_descale_head_stride = q_descale.stride(1);
+            params.q_descale_mblock_stride = 0;
         } else {
             params.q_descale_ptr = nullptr;
         }
@@ -1197,6 +1198,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             params.k_descale_ptr = static_cast<float*>(k_descale.data_ptr());
             params.k_descale_batch_stride = k_descale.stride(0);
             params.k_descale_head_stride = k_descale.stride(1);
+            params.k_descale_nblock_stride = 0;
         } else {
             params.k_descale_ptr = nullptr;
         }
@@ -1207,6 +1209,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
             params.v_descale_ptr = static_cast<float*>(v_descale.data_ptr());
             params.v_descale_batch_stride = v_descale.stride(0);
             params.v_descale_head_stride = v_descale.stride(1);
+            params.v_descale_dim_stride = 0;
         } else {
             params.v_descale_ptr = nullptr;
         }
@@ -1396,18 +1399,21 @@ mha_fwd_sparse_fp8(Tensor q,   // (b, h, s, 128) or (b, s, h, 128)
         params.q_descale_ptr = static_cast<float*>(q_descale.data_ptr());
         params.q_descale_batch_stride = q_descale.stride(0);
         params.q_descale_head_stride = q_descale.stride(1);
+        params.q_descale_mblock_stride = 0;
     }
     if (k_descale_.has_value()) {
         auto k_descale = k_descale_.value();
         params.k_descale_ptr = static_cast<float*>(k_descale.data_ptr());
         params.k_descale_batch_stride = k_descale.stride(0);
         params.k_descale_head_stride = k_descale.stride(1);
+        params.k_descale_nblock_stride = 0;
     }
     if (v_descale_.has_value()) {
         auto v_descale = v_descale_.value();
         params.v_descale_ptr = static_cast<float*>(v_descale.data_ptr());
         params.v_descale_batch_stride = v_descale.stride(0);
         params.v_descale_head_stride = v_descale.stride(1);
+        params.v_descale_dim_stride = 0;
     }
 
     auto device_idx = torch::stable::accelerator::getCurrentDeviceIndex();
@@ -1418,6 +1424,150 @@ mha_fwd_sparse_fp8(Tensor q,   // (b, h, s, 128) or (b, s, h, 128)
     STD_TORCH_CHECK(false, "This flash attention build does not support FP8 hdim128 block sparse forward.");
 #else
     run_mha_fwd_sparse_fp8_hdim128(params, stream);
+#endif
+    return {out, softmax_lse};
+}
+
+std::tuple<Tensor, Tensor>
+mha_fwd_sparse_int8_qk_fp8_v(Tensor q,   // (b, h, s, 128) or (b, s, h, 128), int8
+                             Tensor k,   // (b, h, s, 128) or (b, s, h, 128), int8
+                             Tensor v,   // (b, h, s, 128) or (b, s, h, 128), fp8 e4m3
+                             Tensor block_indices,
+                             Tensor q_descale,
+                             Tensor k_descale,
+                             Tensor v_descale,
+                             std::optional<double> softmax_scale_,
+                             int64_t sm_margin,
+                             bool is_bshd) {
+    auto dprops = get_device_prop();
+    STD_TORCH_CHECK(dprops->major == 9, "INT8-QK/FP8-V block sparse forward only supports SM90 GPUs");
+    STD_TORCH_CHECK(q.scalar_type() == torch::headeronly::ScalarType::Char, "q must have dtype torch.int8");
+    STD_TORCH_CHECK(k.scalar_type() == torch::headeronly::ScalarType::Char, "k must have dtype torch.int8");
+    STD_TORCH_CHECK(v.scalar_type() == torch::headeronly::ScalarType::Float8_e4m3fn, "v must have dtype torch.float8_e4m3fn");
+    CHECK_DEVICE(q); CHECK_DEVICE(k); CHECK_DEVICE(v); CHECK_DEVICE(block_indices);
+    CHECK_DEVICE(q_descale); CHECK_DEVICE(k_descale); CHECK_DEVICE(v_descale);
+    CHECK_CONTIGUOUS(q); CHECK_CONTIGUOUS(k); CHECK_CONTIGUOUS(v); CHECK_CONTIGUOUS(block_indices);
+    CHECK_CONTIGUOUS(q_descale); CHECK_CONTIGUOUS(k_descale); CHECK_CONTIGUOUS(v_descale);
+    STD_TORCH_CHECK(q.dim() == 4, "q must have shape (batch, heads, seqlen, 128) or (batch, seqlen, heads, 128)");
+    for (int i = 0; i < 4; ++i) {
+        STD_TORCH_CHECK(k.size(i) == q.size(i), "k must have the same shape as q");
+        STD_TORCH_CHECK(v.size(i) == q.size(i), "v must have the same shape as q");
+    }
+    STD_TORCH_CHECK(q.size(3) == 128, "INT8-QK/FP8-V block sparse forward v1 only supports head_dim=128");
+    STD_TORCH_CHECK(block_indices.scalar_type() == torch::headeronly::ScalarType::Int, "block_indices must have dtype torch.int32");
+    STD_TORCH_CHECK(block_indices.dim() == 4, "block_indices must have shape (batch, heads, num_m_blocks, sparse_blocks)");
+    STD_TORCH_CHECK(q_descale.scalar_type() == torch::headeronly::ScalarType::Float, "q_descale must have dtype torch.float32");
+    STD_TORCH_CHECK(k_descale.scalar_type() == torch::headeronly::ScalarType::Float, "k_descale must have dtype torch.float32");
+    STD_TORCH_CHECK(v_descale.scalar_type() == torch::headeronly::ScalarType::Float, "v_descale must have dtype torch.float32");
+
+    int const batch_size = q.size(0);
+    int const num_heads = is_bshd ? q.size(2) : q.size(1);
+    int const seqlen = is_bshd ? q.size(1) : q.size(2);
+    int const head_size = q.size(3);
+    double softmax_scale = 1.0 / sqrt(double(head_size));
+    if (softmax_scale_.has_value()) { softmax_scale = softmax_scale_.value(); }
+
+    auto kBlockMN_kernel_args = tile_size_fwd_sm90(128, 128, false /*is_causal*/, false /*is_local*/,
+                                                   1 /*element_size*/, false /*v_colmajor*/,
+                                                   false /*paged_kv_non_TMA*/, false /*softcap*/);
+    int const kBlockM = std::get<0>(kBlockMN_kernel_args);
+    int const kBlockN = std::get<1>(kBlockMN_kernel_args);
+    int const num_m_blocks = (seqlen + kBlockM - 1) / kBlockM;
+    int const num_n_blocks = (seqlen + kBlockN - 1) / kBlockN;
+    int const sparse_blocks = block_indices.size(3);
+    CHECK_SHAPE(block_indices, batch_size, num_heads, num_m_blocks, sparse_blocks);
+    CHECK_SHAPE(q_descale, batch_size, num_heads, num_m_blocks);
+    CHECK_SHAPE(k_descale, batch_size, num_heads, num_n_blocks);
+    CHECK_SHAPE(v_descale, batch_size, num_heads, head_size);
+    STD_TORCH_CHECK(sparse_blocks > 0, "block_indices must contain at least one K block per Q block");
+    STD_TORCH_CHECK(num_n_blocks > 0 || seqlen == 0, "invalid seqlen");
+
+    auto device_guard = make_device_guard(q);
+    Tensor out = is_bshd
+        ? torch::stable::new_empty(q, {batch_size, seqlen, num_heads, head_size}, std::make_optional(torch::headeronly::ScalarType::BFloat16))
+        : torch::stable::new_empty(q, {batch_size, num_heads, seqlen, head_size}, std::make_optional(torch::headeronly::ScalarType::BFloat16));
+    Tensor softmax_lse = torch::stable::new_empty(q, {batch_size, num_heads, seqlen}, std::make_optional(torch::headeronly::ScalarType::Float));
+
+    if (batch_size == 0 || num_heads == 0 || seqlen == 0) {
+        return {out, softmax_lse};
+    }
+
+    Flash_fwd_params params = {};
+    params.q_ptr = q.data_ptr();
+    params.k_ptr = k.data_ptr();
+    params.v_ptr = v.data_ptr();
+    params.o_ptr = out.data_ptr();
+    params.softmax_lse_ptr = softmax_lse.data_ptr();
+    params.q_batch_stride = q.stride(0);
+    params.k_batch_stride = k.stride(0);
+    params.v_batch_stride = v.stride(0);
+    params.o_batch_stride = out.stride(0);
+    int const head_dim_idx = is_bshd ? 2 : 1;
+    int const row_dim_idx = is_bshd ? 1 : 2;
+    params.q_head_stride = q.stride(head_dim_idx);
+    params.k_head_stride = k.stride(head_dim_idx);
+    params.v_head_stride = v.stride(head_dim_idx);
+    params.o_head_stride = out.stride(head_dim_idx);
+    params.q_row_stride = q.stride(row_dim_idx);
+    params.k_row_stride = k.stride(row_dim_idx);
+    params.v_row_stride = v.stride(row_dim_idx);
+    params.o_row_stride = out.stride(row_dim_idx);
+    params.v_dim_stride = v.stride(3);
+    params.h = num_heads;
+    params.h_k = num_heads;
+    params.b = batch_size;
+    params.b_k = batch_size;
+    params.seqlen_q = seqlen;
+    params.seqlen_k = seqlen;
+    params.seqlen_q_rounded = ((seqlen + 127) / 128) * 128;
+    params.seqlen_k_rounded = ((seqlen + 127) / 128) * 128;
+    params.d = head_size;
+    params.d_rounded = 128;
+    params.dv = head_size;
+    params.dv_rounded = 128;
+    params.total_q = batch_size * seqlen;
+    params.total_k = batch_size * seqlen;
+    params.scale_softmax = float(softmax_scale);
+    params.p_dropout = 1.f;
+    params.rp_dropout = 1.f;
+    params.is_e4m3 = true;
+    params.is_causal = false;
+    params.is_local = false;
+    params.num_splits = 1;
+    params.pack_gqa = false;
+    params.arch = dprops->major * 10 + dprops->minor;
+    params.num_sm = dprops->multiProcessorCount - sm_margin;
+    STD_TORCH_CHECK(params.num_sm > 0, "sm_margin is too large");
+
+    params.block_sparse_indices = static_cast<int*>(block_indices.data_ptr());
+    params.block_sparse_batch_stride = block_indices.stride(0);
+    params.block_sparse_head_stride = block_indices.stride(1);
+    params.block_sparse_mblock_stride = block_indices.stride(2);
+    params.block_sparse_slot_stride = block_indices.stride(3);
+    params.block_sparse_num_m_blocks = num_m_blocks;
+    params.block_sparse_num_blocks = sparse_blocks;
+
+    params.q_descale_ptr = static_cast<float*>(q_descale.data_ptr());
+    params.q_descale_batch_stride = q_descale.stride(0);
+    params.q_descale_head_stride = q_descale.stride(1);
+    params.q_descale_mblock_stride = q_descale.stride(2);
+    params.k_descale_ptr = static_cast<float*>(k_descale.data_ptr());
+    params.k_descale_batch_stride = k_descale.stride(0);
+    params.k_descale_head_stride = k_descale.stride(1);
+    params.k_descale_nblock_stride = k_descale.stride(2);
+    params.v_descale_ptr = static_cast<float*>(v_descale.data_ptr());
+    params.v_descale_batch_stride = v_descale.stride(0);
+    params.v_descale_head_stride = v_descale.stride(1);
+    params.v_descale_dim_stride = v_descale.stride(2);
+
+    auto device_idx = torch::stable::accelerator::getCurrentDeviceIndex();
+    void* stream_ptr = nullptr;
+    TORCH_ERROR_CODE_CHECK(aoti_torch_get_current_cuda_stream(device_idx, &stream_ptr));
+    cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
+#if defined(FLASHATTENTION_DISABLE_FP8) || defined(FLASHATTENTION_DISABLE_HDIM128)
+    STD_TORCH_CHECK(false, "This flash attention build does not support INT8-QK/FP8-V hdim128 block sparse forward.");
+#else
+    run_mha_fwd_sparse_i8_qk_fp8_v_hdim128(params, stream);
 #endif
     return {out, softmax_lse};
 }
@@ -1977,6 +2127,28 @@ void boxed_mha_fwd_sparse_fp8(
     stack[1] = from(softmax_lse);
 }
 
+void boxed_mha_fwd_sparse_int8_qk_fp8_v(
+    StableIValue* stack,
+    uint64_t num_args,
+    uint64_t num_outputs
+) {
+    auto q = to<Tensor>(stack[0]);
+    auto k = to<Tensor>(stack[1]);
+    auto v = to<Tensor>(stack[2]);
+    auto block_indices = to<Tensor>(stack[3]);
+    auto q_descale = to<Tensor>(stack[4]);
+    auto k_descale = to<Tensor>(stack[5]);
+    auto v_descale = to<Tensor>(stack[6]);
+    auto softmax_scale = to<std::optional<double>>(stack[7]);
+    auto sm_margin = to<int64_t>(stack[8]);
+    auto is_bshd = to<bool>(stack[9]);
+
+    auto [out, softmax_lse] = mha_fwd_sparse_int8_qk_fp8_v(q, k, v, block_indices, q_descale, k_descale, v_descale, softmax_scale, sm_margin, is_bshd);
+
+    stack[0] = from(out);
+    stack[1] = from(softmax_lse);
+}
+
 void boxed_mha_bwd(
     StableIValue* stack,
     uint64_t num_args,
@@ -2140,6 +2312,17 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "float? softmax_scale = None,"
         "int sm_margin = 0,"
         "bool is_bshd = False) -> (Tensor, Tensor)");
+    m.def("fwd_sparse_int8_qk_fp8_v("
+        "Tensor q,"
+        "Tensor k,"
+        "Tensor v,"
+        "Tensor block_indices,"
+        "Tensor q_descale,"
+        "Tensor k_descale,"
+        "Tensor v_descale,"
+        "float? softmax_scale = None,"
+        "int sm_margin = 0,"
+        "bool is_bshd = False) -> (Tensor, Tensor)");
     m.def("get_scheduler_metadata("
         "int batch_size,"
         "int max_seqlen_q,"
@@ -2172,5 +2355,6 @@ STABLE_TORCH_LIBRARY_IMPL(flash_attn_3, CUDA, m) {
     m.impl("bwd", &boxed_mha_bwd);
     m.impl("fwd_combine", &boxed_mha_combine);
     m.impl("fwd_sparse_fp8", &boxed_mha_fwd_sparse_fp8);
+    m.impl("fwd_sparse_int8_qk_fp8_v", &boxed_mha_fwd_sparse_int8_qk_fp8_v);
     m.impl("get_scheduler_metadata", &boxed_mha_fwd_get_scheduler_metadata);
 }

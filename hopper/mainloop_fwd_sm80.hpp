@@ -152,7 +152,7 @@ struct CollectiveMainloopFwdSm80 {
     using StridePageTable = cute::Stride<int64_t, _1>;
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
-    using StrideDescale = cute::Stride<int64_t, int64_t>;
+    using StrideDescale = cute::Stride<int64_t, int64_t, int64_t>;
     using StrideBlockSparse = cute::Stride<int64_t, int64_t, int64_t, int64_t>;
 
     static constexpr bool Share_QV_Smem = Q_in_regs;

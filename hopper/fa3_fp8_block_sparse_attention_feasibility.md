@@ -97,6 +97,110 @@ flash_attn_3::fwd_sparse_fp8(
 
 `is_bshd=False` 表示 `[B,H,L,D]`；`is_bshd=True` 表示 `[B,L,H,D]`。
 
+## Mixed INT8-QK / FP8-V V1
+
+新增 mixed-quant sparse forward 覆盖如下量化粒度：
+
+- Q: int8，descale 为 `[B,H,num_m_blocks]`，即 per batch、per head、per Q block。
+- K: int8，descale 为 `[B,H,num_n_blocks]`，即 per batch、per head、per K block。
+- V: fp8 e4m3，descale 为 `[B,H,D]`，即 per batch、per head、per channel。
+
+数学关系是正确的。对每个 Q block `m` 和 K block `n`，INT8 QK GMMA 得到 int32 accumulator:
+
+```text
+S_int[m,n] = Q_i8[m] @ K_i8[n]^T
+S_fp32[m,n] = S_int[m,n].float() * descale_q[b,h,m] * descale_k[b,h,n]
+P[m,n] = softmax(S_fp32[m,n] * softmax_scale)
+```
+
+因此 Q/K descale 必须在每个 Q tile x K tile 的 QK 后、mask/softmax 前应用。不能像原 FP8 per-head scale 那样只在 CTA 开头乘一次。
+
+V 是 per channel descale，且不影响 softmax 概率。FA3 online softmax 累加的是未最终归一化的 `O_i`，原公式为：
+
+```text
+O = diag(l_i)^(-1) @ O_acc
+```
+
+若 V 以 per-channel scale 反量化，则可以把 V descale 推迟到输出最后：
+
+```text
+O = diag(l_i)^(-1) @ O_acc @ diag(descale_v[b,h,:])
+```
+
+这与逐 tile 反量化 V 等价，因为 `descale_v[b,h,d]` 只依赖输出 channel，不依赖 K tile 或 softmax row。
+
+### Mixed Python 接口
+
+```python
+flash_attn_sparse_int8_qk_fp8_v_func(
+    q,                 # torch.int8, [B,H,L,128] or [B,L,H,128]
+    k,                 # torch.int8, same shape
+    v,                 # torch.float8_e4m3fn, same shape
+    block_indices,     # torch.int32, [B,H,num_m_blocks,S]
+    q_descale,         # torch.float32, [B,H,num_m_blocks]
+    k_descale,         # torch.float32, [B,H,num_n_blocks]
+    v_descale,         # torch.float32, [B,H,128]
+    softmax_scale=None,
+    sm_margin=0,
+    return_softmax_lse=False,
+    layout="bhsd",
+)
+```
+
+底层 Torch op:
+
+```text
+flash_attn_3::fwd_sparse_int8_qk_fp8_v(
+    Tensor q,
+    Tensor k,
+    Tensor v,
+    Tensor block_indices,
+    Tensor q_descale,
+    Tensor k_descale,
+    Tensor v_descale,
+    float? softmax_scale = None,
+    int sm_margin = 0,
+    bool is_bshd = False,
+) -> (Tensor, Tensor)
+```
+
+输出仍为 BF16，layout 与输入一致；`softmax_lse` 为 `[B,H,L]`。
+
+### Mixed 实现位置
+
+- `hopper/flash.h`
+  - 扩展 descale stride，新增 Q block、K block、V channel 维 stride。
+  - 声明 `run_mha_fwd_sparse_i8_qk_fp8_v_hdim128`。
+- `hopper/flash_fwd_launch_template.h`
+  - `run_flash_fwd` 增加 `ElementV`、`ElementAccumQK`、`ElementAccumPV` 模板参数。
+  - mixed 实例化使用 `Element=int8_t`、`ElementV=cutlass::float_e4m3_t`、`ElementAccumQK=int32_t`、`ElementAccumPV=float`。
+- `hopper/mainloop_fwd_sm90_tma_gmma_ws.hpp`
+  - Q/K smem、TMA、QK GMMA 使用 `ElementQK`。
+  - V/P smem、TMA、PV GMMA 使用 `ElementV`。
+  - QK int32 accumulator 在 mask/softmax 前转换为 FP32。
+  - 每个 sparse slot 按 `descale_q[b,h,m_block] * descale_k[b,h,n_block]` 缩放 score。
+  - 最终 `softmax.rescale_o` 后按输出列乘 `descale_v[b,h,d]`。
+- `hopper/instantiations/flash_fwd_hdim128_i8_qk_e4m3_v_block_sparse_sm90.cu`
+  - mixed sparse hdim128 SM90 专用实例化。
+- `hopper/flash_api.cpp` / `hopper/flash_api_stable.cpp`
+  - regular/stable Torch API 和 boxed wrapper。
+- `hopper/flash_attn_interface.py`
+  - Python wrapper `flash_attn_sparse_int8_qk_fp8_v_func`。
+- `hopper/setup.py`
+  - 纳入新增实例化编译。
+
+### Mixed 性能影响
+
+直觉上，性能影响不应非常大，但不完全是零成本：
+
+- QK GMMA 从 FP8 accumulator 变为 INT8xINT8->INT32，随后每个 score fragment 需要 INT32->FP32 转换。
+- Q/K descale 从每 head 一次变为每 Q/K block pair 一次，增加少量 scale load 和 FP32 multiply。
+- V descale 从标量变为 per-channel，最终 O 需要按列加载 `[D]` 个 scale 并逐 accumulator 元素相乘。
+- Q/K int8 和 V fp8 都是 1 byte，TMA/SMEM 带宽量级与原 FP8 V1 相近。
+- 若 sparse pattern 规律，主要瓶颈仍大概率是 K/V block locality、`S` 大小和 fixed overhead，而不是这些 descale 乘法。
+
+因此预期 mixed 版本相比原 FP8 sparse V1 会有小幅额外开销，但在 `S` 足够大、pattern 规律、L2 locality 好的场景下，通常不会成为主瓶颈。需要 H100 上用 Nsight Compute 重点观察 `smsp__inst_executed_pipe_tensor`、L2 hit rate、INT32->FP32 convert 指令占比和 final O scale 指令占比。
+
 ## 核心代码位置
 
 - `hopper/flash.h`: `Flash_fwd_params` 新增 sparse table 指针、stride、`num_m_blocks` 和 `num_blocks`；声明 `run_mha_fwd_sparse_fp8_hdim128`。

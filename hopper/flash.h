@@ -56,10 +56,13 @@ struct Flash_fwd_params : public Qkv_params {
     float * __restrict__ v_descale_ptr;
     index_t q_descale_batch_stride;
     index_t q_descale_head_stride;
+    index_t q_descale_mblock_stride;
     index_t k_descale_batch_stride;
     index_t k_descale_head_stride;
+    index_t k_descale_nblock_stride;
     index_t v_descale_batch_stride;
     index_t v_descale_head_stride;
+    index_t v_descale_dim_stride;
 
     // Block-sparse forward, fixed number of K blocks per Q block.
     int * __restrict__ block_sparse_indices;  // (b, h, num_m_blocks, num_sparse_blocks), int32
@@ -227,6 +230,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
 template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA>
 void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 void run_mha_fwd_sparse_fp8_hdim128(Flash_fwd_params &params, cudaStream_t stream);
+void run_mha_fwd_sparse_i8_qk_fp8_v_hdim128(Flash_fwd_params &params, cudaStream_t stream);
 void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bool packgqa, int blockM, int blockN, bool enable_pdl);
 template <int Arch, typename T, int kHeadDim, bool Has_softcap>
 void run_mha_bwd_(Flash_bwd_params &params, cudaStream_t stream);

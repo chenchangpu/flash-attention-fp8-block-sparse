@@ -986,6 +986,55 @@ def flash_attn_sparse_fp8_func(
     return (out, softmax_lse) if return_softmax_lse else out
 
 
+def flash_attn_sparse_int8_qk_fp8_v_func(
+    q,
+    k,
+    v,
+    block_indices,
+    q_descale,
+    k_descale,
+    v_descale,
+    softmax_scale=None,
+    sm_margin=0,
+    return_softmax_lse=False,
+    layout="bhsd",
+):
+    """
+    First-cut mixed-quant block-sparse forward for Hopper.
+
+    Arguments:
+        q, k: contiguous tensors shaped (batch, heads, seqlen, 128) when layout="bhsd",
+            or (batch, seqlen, heads, 128) when layout="bshd", dtype torch.int8.
+        v: same shape as q/k, dtype torch.float8_e4m3fn.
+        block_indices: contiguous int32 tensor shaped (batch, heads, num_m_blocks, sparse_blocks).
+        q_descale: contiguous float32 tensor shaped (batch, heads, num_m_blocks).
+        k_descale: contiguous float32 tensor shaped (batch, heads, num_n_blocks).
+        v_descale: contiguous float32 tensor shaped (batch, heads, 128).
+        layout: "bhsd" / "bhld" for (batch, heads, seqlen, dim), or
+            "bshd" / "blhd" for (batch, seqlen, heads, dim).
+
+    Return:
+        out: same layout as q, dtype torch.bfloat16.
+        softmax_lse if return_softmax_lse=True: (batch, heads, seqlen), dtype torch.float32.
+    """
+    if layout not in ("bhsd", "bhld", "bshd", "blhd"):
+        raise ValueError(f"layout must be one of 'bhsd', 'bhld', 'bshd', or 'blhd', got {layout!r}")
+    is_bshd = layout in ("bshd", "blhd")
+    out, softmax_lse = flash_attn_3_gpu.fwd_sparse_int8_qk_fp8_v(
+        q,
+        k,
+        v,
+        block_indices,
+        q_descale,
+        k_descale,
+        v_descale,
+        softmax_scale,
+        sm_margin,
+        is_bshd,
+    )
+    return (out, softmax_lse) if return_softmax_lse else out
+
+
 def flash_attn_with_kvcache(
     q,
     k_cache,
